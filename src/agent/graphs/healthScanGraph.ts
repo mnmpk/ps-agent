@@ -1,4 +1,4 @@
-import { END, START, StateGraph } from "@langchain/langgraph";
+import { END, START, StateGraph, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { HealthScanState, type HealthScanStateType } from "../state.js";
 import { DirectCollector } from "../../collectors/direct/directCollector.js";
 import { AtlasCollector } from "../../collectors/atlas/atlasCollector.js";
@@ -51,17 +51,34 @@ export function canScanLive(source: Source): boolean {
 
 // --- nodes -----------------------------------------------------------------
 
+/**
+ * Optional post-collection hook (passed via `configurable.augmentFacts`) that
+ * enriches facts before the rule engine runs — e.g. Atlas API log signals.
+ * Failures are recorded as warnings, never fail the scan.
+ */
+export type AugmentFacts = (facts: CollectedFactsType) => Promise<void>;
+
 /** collect_facts: gather raw facts (no judgement). */
 async function collectFacts(
   state: HealthScanStateType,
+  config?: LangGraphRunnableConfig,
 ): Promise<Partial<HealthScanStateType>> {
   const collector = collectorFor(state.source);
+  let facts: CollectedFactsType;
   try {
-    const facts = await collector.collect();
-    return { facts };
+    facts = await collector.collect();
   } finally {
     await collector.close();
   }
+  const augment = config?.configurable?.augmentFacts as AugmentFacts | undefined;
+  if (augment) {
+    try {
+      await augment(facts);
+    } catch (err) {
+      facts.warnings.push(`Fact enrichment failed: ${(err as Error).message}`);
+    }
+  }
+  return { facts };
 }
 
 /** run_rule_engine: deterministic findings + score (no LLM). */
@@ -164,6 +181,8 @@ export interface RunGraphScanOptions {
   store?: ScanStore;
   /** Emit scan.started/completed/failed on the shared event bus. */
   emitEvents?: boolean;
+  /** Enrich collected facts before the rule engine runs (see AugmentFacts). */
+  augmentFacts?: AugmentFacts;
 }
 
 /**
@@ -186,11 +205,14 @@ export async function runGraphScan(
 
   try {
     const app = buildHealthScanGraph();
-    const final = await app.invoke({
-      source,
-      thresholds: resolveThresholds(source),
-      summarize: options.summarize ?? false,
-    });
+    const final = await app.invoke(
+      {
+        source,
+        thresholds: resolveThresholds(source),
+        summarize: options.summarize ?? false,
+      },
+      options.augmentFacts ? { configurable: { augmentFacts: options.augmentFacts } } : undefined,
+    );
 
     if (!final.facts || !final.score) {
       throw new Error("Scan graph produced incomplete state");

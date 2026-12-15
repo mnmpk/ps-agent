@@ -115,7 +115,9 @@ export const SourceSchema = z.object({
     .object({
       getMongoData: z.object({ at: z.string() }).optional(),
       mdiag: z.object({ at: z.string() }).optional(),
-      mongodLog: z.object({ at: z.string() }).optional(),
+      mongodLog: z
+        .object({ at: z.string(), origin: z.enum(["upload", "atlasApi"]).optional() })
+        .optional(),
     })
     .optional(),
   /** Scheduling + threshold overrides for this deployment. */

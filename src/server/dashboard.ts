@@ -154,7 +154,7 @@ export function renderDashboard(): string {
   .card .sched { margin-top: 10px; display: flex; align-items: center; gap: 6px; font-size: 12px; }
   .card .sched select { padding: 4px 6px; font-size: 12px; }
   .scanbtn { padding: 4px 10px; font-size: 12px; }
-  .scanbtn:disabled { opacity: .6; cursor: default; }
+  .scanbtn:disabled, .importbtn:disabled { opacity: .6; cursor: default; }
   .scanning { outline: 2px solid var(--accent); }
 </style>
 </head>
@@ -222,7 +222,8 @@ async function renderFleet() {
           <option value="atlas">Atlas (cloud)</option>
           <option value="on-prem">On-prem (self-managed)</option>
         </select>
-        <button class="action" onclick="addSource()">Add deployment</button>
+        <button class="action" id="addbtn" onclick="addSource()">Add deployment</button>
+        <span class="muted" id="addstatus" style="font-size:12px"></span>
       </div>
       <div class="muted" style="font-size:12px;margin-top:2px">Add whatever is available — each input just enables more scans/metrics. You can supplement later from the deployment's detail page.</div>
 
@@ -275,6 +276,7 @@ async function renderFleet() {
   if (fleet.length === 0) {
     el.innerHTML = form + '<div class="empty">No deployments registered yet. Add one above.</div>';
     onDeploymentChange();
+    applyAddState();
     return;
   }
   const cards = fleet.map(f => {
@@ -304,6 +306,7 @@ async function renderFleet() {
   }).join('');
   el.innerHTML = form + '<div class="cards">' + cards + '</div>';
   onDeploymentChange();
+  applyAddState();
 }
 
 async function setSchedule(sourceId, seconds) {
@@ -347,7 +350,7 @@ function onDeploymentChange() {
     ? '(mongod.log only for Atlas)'
     : '(any mix of getMongoData, mdiag, FTDC, mongod.log — across nodes)';
   document.getElementById('addhint').textContent = atlas
-    ? 'Atlas deployment. Add a connection string / MCP for live health checks, an Atlas API key for trends & capacity, and/or a mongod.log for log signals & slow queries.'
+    ? 'Atlas deployment. Add a connection string / MCP for live health checks, an Atlas API key for trends, capacity & mongod.log (fetched automatically on scan), and/or upload a mongod.log for log signals & slow queries.'
     : 'On-prem deployment. Add a connection string / MCP for live checks, Ops Manager API for trends, and/or import getMongoData / FTDC / mdiag / mongod.log diagnostics.';
 }
 function onMcpTransportChange() {
@@ -384,7 +387,22 @@ function collectConnectivityBody(deployment) {
   return body;
 }
 
+// In-flight state of the Add-deployment action. Kept outside the DOM so a fleet
+// re-render (e.g. SSE scan.completed) mid-add keeps the button disabled.
+let addInFlight = null;
+function setAddStatus(msg) {
+  if (addInFlight) addInFlight.msg = msg;
+  applyAddState();
+}
+function applyAddState() {
+  const btn = document.getElementById('addbtn');
+  const st = document.getElementById('addstatus');
+  if (btn) { btn.disabled = !!addInFlight; btn.textContent = addInFlight ? 'Adding…' : 'Add deployment'; }
+  if (st) st.textContent = addInFlight ? (addInFlight.msg || '') : '';
+}
+
 async function addSource() {
+  if (addInFlight) return;
   const name = val('name') || 'deployment';
   const deployment = document.getElementById('deployment').value;
   const conn = collectConnectivityBody(deployment);
@@ -396,6 +414,8 @@ async function addSource() {
     return alert('Add at least one input: a connection string / MCP / Atlas or Ops Manager API, or import a diagnostic file.');
   }
 
+  addInFlight = { msg: 'Registering…' };
+  applyAddState();
   try {
     // 1) Register the deployment (name + type + any connectivity).
     const src = await api('/api/sources', {
@@ -403,12 +423,22 @@ async function addSource() {
       body: JSON.stringify({ name, deployment, ...conn }),
     });
     // 2) Import any diagnostic files into it.
-    if (files.length) await importDiagnostics(files, undefined, src.id, true);
+    if (files.length) {
+      await importDiagnostics(files, undefined, src.id, true, setAddStatus);
+    }
     // 3) Scan if we have a live connection; otherwise the import already produced a scan.
     const hasLive = conn.connectionString || conn.mcp || conn.atlas || conn.opsManager;
-    if (hasLive) await api('/api/sources/' + src.id + '/scan?summarize=1', { method: 'POST' });
+    if (hasLive) {
+      setAddStatus('Scanning…');
+      await api('/api/sources/' + src.id + '/scan?summarize=1', { method: 'POST' });
+    }
+    addInFlight = null;
     renderFleet();
-  } catch (e) { alert('Failed: ' + e.message); }
+  } catch (e) {
+    addInFlight = null;
+    applyAddState();
+    alert('Failed: ' + e.message);
+  }
 }
 
 async function openDetail(sourceId, scanId) {
@@ -510,19 +540,21 @@ function renderDetail(scan) {
           \${scoreHtml}
           <div style="margin-top:10px;display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap">
             <button class="action scanbtn" id="scanbtn-detail" data-sid="\${scan.sourceId}" onclick="scanNow('\${scan.sourceId}', true)" title="Run a scan">Scan now</button>
-            <button class="ghost" onclick="document.getElementById('bundleFile').click()" title="Attach any mix of getMongoData, mdiag, FTDC, or mongod.log files (across nodes) — auto-detected and merged into this deployment">Import files…</button>
-            <button class="ghost" onclick="document.getElementById('bundleFolder').click()" title="Import a whole folder of diagnostics (recurses into subfolders) — each file is auto-detected and merged into this deployment">Import folder…</button>
+            <button class="ghost importbtn" onclick="document.getElementById('bundleFile').click()" title="Attach any mix of getMongoData, mdiag, FTDC, or mongod.log files (across nodes) — auto-detected and merged into this deployment">Import files…</button>
+            <button class="ghost importbtn" onclick="document.getElementById('bundleFolder').click()" title="Import a whole folder of diagnostics (recurses into subfolders) — each file is auto-detected and merged into this deployment">Import folder…</button>
             <input type="file" id="bundleFile" multiple style="display:none" onchange="uploadBundle('\${scan.sourceId}', this)" />
             <input type="file" id="bundleFolder" webkitdirectory directory multiple style="display:none" onchange="uploadBundle('\${scan.sourceId}', this)" />
             <button class="ghost" onclick="removeSource('\${scan.sourceId}', '\${esc(scan.sourceName)}')">Deregister</button>
           </div>
-          <div class="muted" id="mdiag-status" style="font-size:11px;margin-top:4px;text-align:right">\${scan.facts.os ? 'mdiag attached ✓' : ''}</div>
+          <div class="muted" id="mdiag-status" style="font-size:11px;margin-top:4px;text-align:right">\${scan.facts.os && (scan.facts.os.mdiagRef || scan.facts.os.mdiagVersion || scan.facts.os.swappiness != null || scan.facts.os.transparentHugePages != null) ? 'mdiag attached ✓' : ''}</div>
           <div class="muted" id="ftdc-status" style="font-size:11px;margin-top:2px;text-align:right"></div>
           <div class="muted" id="ftdc-provenance" style="font-size:11px;margin-top:2px;text-align:right"></div>
         </div>
       </div>
     </div>
     \${analysis}
+    <div id="topology-panel">\${topologyPanel(scan.topologyGraph)}</div>
+    \${nodesPanel(scan.facts.nodes)}
     <div id="availability-panel"></div>
     <div id="capacity-panel"></div>
     <div id="metrics-panel"></div>
@@ -543,6 +575,145 @@ function renderDetail(scan) {
   // Per-node FTDC metric charts. Pass members so we can default to the PRIMARY.
   loadMetrics(scan.sourceId, members);
 }
+
+// --- topology diagram -------------------------------------------------------
+// Renders the server-built topology graph (src/core/topologyGraph.ts) as an
+// inline SVG: one column per group (routers → config → shards / replica set),
+// role-coloured node boxes, router→group edges for sharded clusters.
+const TOPO_ROLE = {
+  PRIMARY:    { color: 'var(--green)', label: 'PRIMARY' },
+  SECONDARY:  { color: 'var(--accent)', label: 'SECONDARY' },
+  ARBITER:    { color: 'var(--muted)', label: 'ARBITER' },
+  HIDDEN:     { color: 'var(--cyan)', label: 'HIDDEN' },
+  MONGOS:     { color: 'var(--amber)', label: 'MONGOS' },
+  STANDALONE: { color: 'var(--accent)', label: 'STANDALONE' },
+  OTHER:      { color: 'var(--muted)', label: '' },
+};
+
+function topologyPanel(g) {
+  if (!g || !g.groups || g.groups.length === 0) return '';
+  const NW = 210, NH = 46, GAP = 10, HEAD = 34, PAD = 14, GW = NW + 20, COLW = GW + 24;
+  // Strip the domain suffix shared by every host (e.g. ".abcd.mongodb.net") so
+  // names fit; it's shown once in the header instead.
+  const allHosts = [].concat(...g.groups.map(x => x.nodes.map(n => n.host)));
+  const suffix = commonHostSuffix(allHosts);
+  const short = h => {
+    if (!suffix) return h;
+    const m = String(h).match(/^(.*?)(:\\d+)?$/);
+    return m && m[1].endsWith(suffix.host) ? m[1].slice(0, m[1].length - suffix.host.length) + (m[2] || '') : h;
+  };
+  const routers = g.groups.find(x => x.kind === 'routers');
+  const others = g.groups.filter(x => x.kind !== 'routers');
+  const headOf = grp => HEAD + (grp.notes.length ? 8 : 0);
+  const groupH = grp => headOf(grp) + grp.nodes.length * (NH + GAP) + PAD - GAP;
+  // Routers: one horizontal row across the top. Others: one column each below.
+  const RH = routers ? HEAD + NH + PAD : 0;
+  const RGAP = routers ? 44 : 0;
+  const W = Math.max(others.length * COLW, routers ? routers.nodes.length * (NW + GAP) + 20 + GAP : 0) + 10;
+  const H = RH + RGAP + (others.length ? Math.max(...others.map(groupH)) : 0) + 12;
+
+  const nodeSvg = (n, x, y) => {
+    const r = TOPO_ROLE[n.role] || TOPO_ROLE.OTHER;
+    const stroke = n.healthy ? r.color : 'var(--red)';
+    const tip = [n.host, n.state, n.version ? 'v'+n.version : '', n.lagSec!=null ? 'lag '+n.lagSec+'s' : '',
+      n.pingMs!=null ? 'ping '+n.pingMs+'ms' : '', n.votes!=null ? 'votes '+n.votes : '', n.priority!=null ? 'priority '+n.priority : '',
+      n.self ? '(scanned node)' : ''].filter(Boolean).join(' · ');
+    const sub = r.label
+      ? r.label + (!n.healthy && n.state && n.state !== r.label ? ' — ' + n.state : '')
+      : (n.state || 'member');
+    return '<g><title>'+esc(tip)+'</title>'
+      + '<rect x="'+x+'" y="'+y+'" width="'+NW+'" height="'+NH+'" rx="6" fill="var(--panel)" stroke="'+stroke+'" stroke-width="'+(n.self?2:1.2)+'"'+(n.healthy?'':' stroke-dasharray="4 3"')+' />'
+      + '<rect x="'+x+'" y="'+y+'" width="4" height="'+NH+'" rx="2" fill="'+stroke+'" />'
+      + '<text x="'+(x+10)+'" y="'+(y+18)+'" fill="var(--text)" font-size="11.5" font-family="ui-monospace,monospace">'+esc(trunc(short(n.host), 28))+'</text>'
+      + '<text x="'+(x+10)+'" y="'+(y+35)+'" fill="'+stroke+'" font-size="10" font-weight="600">'+esc(trunc(sub, 26))+'</text>'
+      + (n.lagSec!=null ? '<text x="'+(x+NW-6)+'" y="'+(y+35)+'" text-anchor="end" fill="'+(n.lagSec>=10?'var(--amber)':'var(--muted)')+'" font-size="10">lag '+fmtLag(n.lagSec)+'</text>' : '')
+      + '</g>';
+  };
+  const groupBox = (grp, x, y, w, h) => {
+    const warn = grp.notes.length > 0;
+    return '<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="8" fill="var(--panel2)" stroke="'+(warn?'var(--amber)':'var(--border)')+'" />'
+      + '<text x="'+(x+10)+'" y="'+(y+18)+'" fill="var(--text)" font-size="12" font-weight="600">'+esc(trunc(grp.label, Math.floor(w / 7.5)))+'</text>'
+      + (warn ? '<text x="'+(x+10)+'" y="'+(y+33)+'" fill="var(--amber)" font-size="10"><title>'+esc(grp.notes.join(' · '))+'</title>'+esc(trunc(grp.notes.join(' · '), Math.floor(w / 5.6)))+'</text>' : '');
+  };
+
+  let body = '', edges = '';
+  if (routers) {
+    const rw = routers.nodes.length * (NW + GAP) + 20 - GAP;
+    body += groupBox(routers, 6, 6, rw, RH - 6);
+    routers.nodes.forEach((n, i) => { body += nodeSvg(n, 16 + i * (NW + GAP), 6 + HEAD); });
+    const fx = 6 + rw / 2, fy = RH;
+    others.forEach((grp, ci) => {
+      const tx = 6 + ci * COLW + GW / 2, ty = RH + RGAP + 6;
+      const my = (fy + ty) / 2;
+      edges += '<path d="M'+fx+','+fy+' C'+fx+','+my+' '+tx+','+my+' '+tx+','+ty+'" fill="none" stroke="var(--muted)" stroke-opacity=".5" stroke-width="1.4" />';
+    });
+  }
+  others.forEach((grp, ci) => {
+    const x = 6 + ci * COLW, y = RH + RGAP + 6;
+    body += groupBox(grp, x, y, GW, groupH(grp));
+    grp.nodes.forEach((n, i) => { body += nodeSvg(n, x + 10, y + headOf(grp) + i * (NH + GAP)); });
+  });
+  const legend = ['PRIMARY','SECONDARY','HIDDEN','ARBITER','MONGOS'].map(k =>
+    '<span style="display:inline-flex;align-items:center;gap:4px;margin-right:10px"><span style="width:10px;height:10px;border-radius:2px;background:'+TOPO_ROLE[k].color+'"></span>'+k.toLowerCase()+'</span>').join('')
+    + '<span style="display:inline-flex;align-items:center;gap:4px"><span style="width:10px;height:10px;border-radius:2px;border:1px dashed var(--red)"></span>unhealthy</span>';
+  const basis = { replSetStatus: 'replSetGetStatus', sharding: 'listShards via mongos', atlasProcesses: 'Atlas processes', single: 'single node', none: '' }[g.basis] || g.basis;
+  return '<div class="panel" style="margin-bottom:20px">'
+    + '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:8px">'
+    + '<div style="font-weight:600">Topology <span class="muted" style="font-weight:400;font-size:12px">(' + esc(g.type) + ' · MongoDB ' + esc(g.mongoVersion) + ')</span></div>'
+    + '<div class="muted" style="font-size:11px">from ' + esc(basis) + (suffix ? ' · hosts *' + esc(suffix.host) : '') + (g.partial ? ' · partial view' : '') + '</div></div>'
+    + '<div style="overflow-x:auto"><svg viewBox="0 0 '+W+' '+H+'" width="'+W+'" height="'+H+'" style="max-width:none;display:block">' + edges + body + '</svg></div>'
+    + '<div class="muted" style="font-size:11px;margin-top:6px">' + legend + '</div>'
+    + (g.partial && g.basis === 'sharding' ? '<div class="muted" style="font-size:11px;margin-top:4px">Shard member roles/health aren\\'t visible through mongos; connect to a shard to see them.</div>' : '')
+    + '</div>';
+}
+function trunc(s, n) { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+// Longest ".domain" suffix shared by all hostnames (ports ignored); only used
+// when it actually saves space. Returns { host: '.x.mongodb.net', port } or null.
+function commonHostSuffix(hosts) {
+  if (hosts.length < 2) return null;
+  const names = hosts.map(h => String(h).replace(/:\\d+$/, ''));
+  if (names.some(n => /^[\\d.]+$/.test(n) || n.indexOf('.') < 0)) return null;
+  const parts = names.map(n => n.split('.').reverse());
+  let k = 0;
+  while (parts.every(p => p.length > k + 1 && p[k] === parts[0][k])) k++;
+  if (k < 2) return null;
+  const host = '.' + parts[0].slice(0, k).reverse().join('.');
+  return host.length >= 8 ? { host } : null;
+}
+function fmtLag(s) { return s < 120 ? s + 's' : s < 7200 ? Math.round(s / 60) + 'm' : (s / 3600).toFixed(1) + 'h'; }
+
+// Per-node hardware/role table (from multi-node FTDC imports).
+function nodesPanel(nodes) {
+  if (!nodes || nodes.length === 0) return '';
+  const rows = nodes.map(n => {
+    const pct = n.diskUsedBytes != null && n.diskTotalBytes ? n.diskUsedBytes / n.diskTotalBytes * 100 : null;
+    const pc = pct == null ? 'var(--muted)' : pct >= 90 ? 'var(--red)' : pct >= 80 ? 'var(--amber)' : 'var(--text)';
+    return '<tr>'
+      + '<td><code>' + esc(n.host) + '</code></td>'
+      + '<td>' + esc(n.stateStr || n.process || '—') + (n.clusterRole ? ' <span class="muted">(' + esc(n.clusterRole) + ')</span>' : '') + '</td>'
+      + '<td>' + esc(n.version || '—') + '</td>'
+      + '<td>' + (n.cpuCores != null ? n.cpuCores : '—') + '</td>'
+      + '<td>' + (n.memSizeMB != null ? fmtBytes(n.memSizeMB * 1048576) : '—') + '</td>'
+      + '<td style="color:' + pc + '">' + (pct == null ? '—' : fmtBytes(n.diskUsedBytes) + ' / ' + fmtBytes(n.diskTotalBytes) + ' (' + pct.toFixed(0) + '%)') + '</td>'
+      + '<td>' + (n.uptimeSec ? fmtUptime(n.uptimeSec) : '—') + '</td>'
+      + '<td class="muted" title="' + esc(n.os || '') + '">' + esc(shortOs(n.os) || '—') + '</td>'
+      + '<td class="muted">' + (n.sampledAt ? fmtDate(n.sampledAt) : '—') + '</td>'
+      + '</tr>';
+  }).join('');
+  return '<div class="panel" style="margin-bottom:20px">'
+    + '<div style="font-weight:600;margin-bottom:8px">Nodes <span class="muted" style="font-weight:400;font-size:12px">(' + nodes.length + ' · host &amp; hardware from FTDC)</span></div>'
+    + '<div style="overflow-x:auto"><table style="white-space:nowrap"><thead><tr><th>Host</th><th>Role</th><th>Version</th><th>Cores</th><th>RAM</th><th>Data disk</th><th>Uptime</th><th>OS</th><th>Sampled</th></tr></thead>'
+    + '<tbody>' + rows + '</tbody></table></div></div>';
+}
+// "Red Hat Enterprise Linux release 8.10 (Ootpa) Kernel …" → "RHEL 8.10".
+function shortOs(os) {
+  if (!os) return '';
+  const s = String(os).replace(/\\s*Kernel .*$/i, '');
+  const m = s.match(/Red Hat Enterprise Linux.*?(\\d+(\\.\\d+)?)/i);
+  if (m) return 'RHEL ' + m[1];
+  return trunc(s.replace(/ release /i, ' ').replace(/\\s*\\(.*?\\)/g, ''), 24);
+}
+function fmtUptime(s) { return s < 3600 ? Math.round(s / 60) + 'm' : s < 172800 ? Math.round(s / 3600) + 'h' : Math.round(s / 86400) + 'd'; }
 
 // Load + render the "data availability" panel: available inputs, missing inputs
 // with their consequence, and a supplement action (import a file / add creds).
@@ -1064,28 +1235,53 @@ function onOfflineDir() {
   el.value = '';
 }
 
+/** POST a FormData via XHR so upload progress can be reported (fetch can't). */
+function postWithProgress(url, fd, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total); };
+    xhr.upload.onload = () => { if (onProgress) onProgress(-1, -1); };
+    xhr.onload = () => {
+      let body = {};
+      try { body = JSON.parse(xhr.responseText); } catch {}
+      resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, statusText: xhr.statusText, body });
+    };
+    xhr.onerror = () => reject(new Error('Network error during upload'));
+    xhr.send(fd);
+  });
+}
+
+let importInFlight = false;
+
 /**
  * Upload any mix of diagnostic files (getMongoData / mdiag / FTDC, multi-node)
  * in one multipart request to the unified import endpoint. If sourceId is given,
  * the files enrich that deployment; otherwise a new one is created.
+ * onStatus (optional) receives progress messages instead of the detail-page status line.
  */
-async function importDiagnostics(files, name, sourceId, silent) {
+async function importDiagnostics(files, name, sourceId, silent, onStatus) {
   if (!files || files.length === 0) return;
   const status = sourceId ? document.getElementById('ftdc-status') : null;
-  const note = (m) => { if (status) status.textContent = m; };
-  note('Uploading ' + files.length + ' file(s)…');
+  const note = onStatus || ((m) => { if (status) status.textContent = m; });
+  const totalBytes = files.reduce((s, f) => s + (f.size || 0), 0);
+  const label = files.length + ' file(s), ' + fmtBytes(totalBytes);
+  note('Uploading ' + label + '…');
   const fd = new FormData();
   if (name) fd.append('name', name);
   for (const f of files) fd.append('files', f, f.name);
   const base = sourceId ? '/api/sources/' + encodeURIComponent(sourceId) + '/import' : '/api/sources/import';
-  const r = await fetch(base, { method: 'POST', body: fd });
+  const r = await postWithProgress(base, fd, (loaded, total) => {
+    if (loaded < 0) note('Uploaded ' + label + ' — analyzing on server…');
+    else note('Uploading ' + label + '… ' + Math.floor(loaded / total * 100) + '%');
+  });
   if (!r.ok) {
-    const msg = (await r.json().catch(()=>({}))).error || r.statusText;
+    const msg = r.body.error || r.statusText || ('HTTP ' + r.status);
     if (silent) throw new Error(msg);
     if (sourceId) { note('Import failed: ' + msg); } else { alert('Import failed: ' + msg); }
     return;
   }
-  const res = await r.json();
+  const res = r.body;
   if ((res.warnings||[]).length) console.warn('import warnings:', res.warnings);
   if (silent) return res; // caller (addSource) drives the next step
   const c = res.counts || {};
@@ -1103,10 +1299,24 @@ async function importDiagnostics(files, name, sourceId, silent) {
   }
 }
 
-function uploadBundle(sourceId, inputEl) {
+async function uploadBundle(sourceId, inputEl) {
   const files = inputEl && inputEl.files;
   if (!files || files.length === 0) return;
-  importDiagnostics([...files], undefined, sourceId);
+  if (importInFlight) return;
+  importInFlight = true;
+  const btns = document.querySelectorAll('.importbtn');
+  btns.forEach(b => { b.disabled = true; });
+  try {
+    await importDiagnostics([...files], undefined, sourceId);
+  } catch (e) {
+    const st = document.getElementById('ftdc-status');
+    if (st) st.textContent = 'Import failed: ' + e.message;
+  } finally {
+    importInFlight = false;
+    inputEl.value = '';
+    // Buttons may have been replaced by a re-render; re-query.
+    document.querySelectorAll('.importbtn').forEach(b => { b.disabled = false; });
+  }
 }
 
 function riskStatusBadge(s) {

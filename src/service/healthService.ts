@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Source, Deployment } from "../core/source.js";
-import type { ScanResult, CollectedFacts } from "../core/types.js";
+import type { ScanResult, CollectedFacts, LogFacts, NodeInfo } from "../core/types.js";
 import { availabilityOf, type Availability } from "../core/capabilities.js";
 import { runGraphScan, scoreFactsToScan, canScanLive } from "../agent/graphs/healthScanGraph.js";
 import { parseGetMongoData } from "../collectors/getmongodata/parse.js";
@@ -51,7 +51,57 @@ function factsScore(f: Omit<CollectedFacts, "sourceId" | "sourceName">): number 
   if (f.hostInfo?.cpuCores) s += 2;
   if (f.serverStatus?.version && f.serverStatus.version !== "unknown") s += 2;
   if (f.serverStatus?.wiredTigerCache) s += 1;
+  if (f.replSetStatus) s += 1;
+  // An arbiter's (tiny) host isn't representative of the data-bearing nodes.
+  if (f.nodes?.[0]?.stateStr === "ARBITER") s -= 10;
   return s;
+}
+
+/** Merge per-node info by host, keeping the most recently sampled entry. */
+export function mergeNodeInfos(...lists: Array<NodeInfo[] | undefined>): NodeInfo[] | undefined {
+  const byHost = new Map<string, NodeInfo>();
+  for (const list of lists) {
+    for (const n of list ?? []) {
+      const cur = byHost.get(n.host);
+      if (!cur || (n.sampledAt ?? "") >= (cur.sampledAt ?? "")) byHost.set(n.host, { ...cur, ...n });
+    }
+  }
+  return byHost.size ? [...byHost.values()].sort((a, b) => a.host.localeCompare(b.host)) : undefined;
+}
+
+/**
+ * Layer FTDC-derived facts onto an existing scan's facts. Existing values win
+ * (getMongoData / mdiag / live data are richer or authoritative); FTDC fills
+ * gaps — replica-set view, topology, data-partition usage, OS limits, config
+ * parameters — and contributes per-node hardware/role info.
+ */
+function mergeFtdcFacts(
+  base: CollectedFacts,
+  ftdc: Omit<CollectedFacts, "sourceId" | "sourceName">,
+  nodes: NodeInfo[] | undefined,
+): CollectedFacts {
+  const repl = base.replSetStatus ?? ftdc.replSetStatus;
+  const baseTopoWeak = base.topology.type === "standalone" && base.topology.nodeCount <= 1;
+  return {
+    ...base,
+    hostInfo: base.hostInfo ?? ftdc.hostInfo,
+    serverStatus: base.serverStatus ?? ftdc.serverStatus,
+    replSetStatus: repl,
+    topology: baseTopoWeak && ftdc.topology.type !== "standalone"
+      ? { ...ftdc.topology, mongoVersion: base.topology.mongoVersion !== "unknown" ? base.topology.mongoVersion : ftdc.topology.mongoVersion }
+      : base.topology,
+    storage: base.storage?.fsTotalBytes ? base.storage : base.storage ? { ...ftdc.storage, ...stripUndefined(base.storage) } : ftdc.storage,
+    os: ftdc.os || base.os ? { ...ftdc.os, ...stripUndefined(base.os) } : undefined,
+    serverParameters: ftdc.serverParameters || base.serverParameters
+      ? { ...ftdc.serverParameters, ...base.serverParameters }
+      : undefined,
+    nodes: mergeNodeInfos(base.nodes, nodes),
+  };
+}
+
+function stripUndefined<T extends object>(o: T | undefined): Partial<T> {
+  if (!o) return {};
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<T>;
 }
 
 /** Result of a unified diagnostic bundle import. */
@@ -437,11 +487,12 @@ export class HealthService {
   private markAttachment(
     source: Source,
     kind: "getMongoData" | "mdiag" | "mongodLog",
+    origin?: "upload" | "atlasApi",
   ): Source {
     const at = new Date().toISOString();
     return {
       ...source,
-      attachments: { ...source.attachments, [kind]: { at } },
+      attachments: { ...source.attachments, [kind]: origin ? { at, origin } : { at } },
     };
   }
 
@@ -588,7 +639,7 @@ export class HealthService {
     parsed: ParsedMongodLog,
     opts: { name?: string; sourceId?: string } = {},
   ): Promise<ScanResult> {
-    const log = parsed.log;
+    const log: LogFacts = { ...parsed.log, origin: "upload", fetchedAt: new Date().toISOString() };
 
     // Aggregate slow-query lines into compact, redaction-safe per-namespace
     // signals and persist them on the source so offline capacity analysis can
@@ -605,7 +656,7 @@ export class HealthService {
     if (opts.sourceId) {
       let source = await this.sources.get(opts.sourceId);
       if (!source) throw new Error(`Source ${opts.sourceId} not found`);
-      source = this.markAttachment(await persistSignals(source), "mongodLog");
+      source = this.markAttachment(await persistSignals(source), "mongodLog", "upload");
       await this.sources.upsert(source);
       const metas = await this.scans.listScans(opts.sourceId);
       const latest = metas[0] ? await this.scans.getScan(metas[0].id) : null;
@@ -638,7 +689,7 @@ export class HealthService {
       name: opts.name ?? log.hostname ?? "mongod-log-import",
       deployment: "on-prem",
     };
-    source = this.markAttachment(source, "mongodLog");
+    source = this.markAttachment(source, "mongodLog", "upload");
     await this.sources.upsert(source);
     await this.audit.record({
       action: "source.register",
@@ -707,9 +758,7 @@ export class HealthService {
       const latest = metas[0] ? await this.scans.getScan(metas[0].id) : null;
       facts = latest
         ? {
-            ...latest.facts,
-            hostInfo: latest.facts.hostInfo ?? parsed.facts.hostInfo,
-            serverStatus: latest.facts.serverStatus ?? parsed.facts.serverStatus,
+            ...mergeFtdcFacts(latest.facts, parsed.facts, parsed.facts.nodes),
             warnings: [...(latest.facts.warnings ?? []), ...parsed.facts.warnings],
             sourceId: source.id,
             sourceName: source.name,
@@ -803,6 +852,9 @@ export class HealthService {
     const nodeRange = new Map<string, { from: number; to: number }>();
     let batchFrom = Infinity;
     let batchTo = -Infinity;
+    let allNodes: NodeInfo[] | undefined;
+    let latestRepl: CollectedFacts["replSetStatus"];
+    let latestReplTs = -Infinity;
 
     // Decode files in parallel across worker threads (x-ray-style), handling
     // each result as it completes so points are appended and memory freed
@@ -853,6 +905,13 @@ export class HealthService {
         bestFacts = parsed.facts;
         bestHost = parsed.host;
       }
+      // Per-node info from EVERY file (each node's newest sample wins).
+      allNodes = mergeNodeInfos(allNodes, parsed.facts.nodes);
+      // Prefer the replica-set view from the newest sample across all files.
+      if (parsed.facts.replSetStatus && parsed.lastTs != null && parsed.lastTs > latestReplTs) {
+        latestReplTs = parsed.lastTs;
+        latestRepl = parsed.facts.replSetStatus;
+      }
 
       for (const s of parsed.series) {
         metricPointsAdded += await this.metrics.appendPoints(
@@ -884,7 +943,22 @@ export class HealthService {
     // Re-bind through an explicit type: `bestFacts` is only assigned inside the
     // decode callback, which defeats TS control-flow narrowing (it would be
     // `never` here otherwise).
-    const snapshot: Omit<CollectedFacts, "sourceId" | "sourceName"> = bestFacts;
+    const best: Omit<CollectedFacts, "sourceId" | "sourceName"> = bestFacts;
+    // Cluster disk = the fullest data-bearing node (what will run out first).
+    const fullest = (allNodes ?? [])
+      .filter((n) => n.stateStr !== "ARBITER" && n.diskTotalBytes && n.diskUsedBytes != null)
+      .sort((a, b) => b.diskUsedBytes! / b.diskTotalBytes! - a.diskUsedBytes! / a.diskTotalBytes!)[0];
+    const snapshot: Omit<CollectedFacts, "sourceId" | "sourceName"> = {
+      ...best,
+      storage: fullest
+        ? { ...best.storage, fsUsedBytes: fullest.diskUsedBytes, fsTotalBytes: fullest.diskTotalBytes }
+        : best.storage,
+      replSetStatus: latestRepl ?? best.replSetStatus,
+      topology: latestRepl
+        ? { type: "replicaSet", mongoVersion: best.topology.mongoVersion, setName: latestRepl.set, nodeCount: latestRepl.members.length }
+        : best.topology,
+      nodes: allNodes,
+    };
     void bestHost;
 
     // Record FTDC provenance on the source (what was ingested, from where, and
@@ -910,9 +984,7 @@ export class HealthService {
       const latest = metas[0] ? await this.scans.getScan(metas[0].id) : null;
       facts = latest
         ? {
-            ...latest.facts,
-            hostInfo: latest.facts.hostInfo ?? snapshot.hostInfo,
-            serverStatus: latest.facts.serverStatus ?? snapshot.serverStatus,
+            ...mergeFtdcFacts(latest.facts, snapshot, snapshot.nodes),
             warnings: [...(latest.facts.warnings ?? []), ...snapshot.warnings, ...warnings],
             sourceId: source.id,
             sourceName: source.name,
@@ -1145,6 +1217,17 @@ export class HealthService {
     return ok;
   }
 
+  /**
+   * Start of a `days`-long window ending at the source's newest stored sample
+   * (or now, if newer data is absent). Anchoring at the data — not the wall
+   * clock — keeps offline imports of older FTDC visible in charts/capacity.
+   */
+  async metricWindowStart(sourceId: string, days: number): Promise<Date> {
+    const latest = await this.metrics.latestTimestamp(sourceId).catch(() => null);
+    const end = latest && latest.getTime() < Date.now() ? latest.getTime() : Date.now();
+    return new Date(end - days * 86_400_000);
+  }
+
   /** Read a stored metric series for a source (for capacity/trend analysis). */
   async getMetricSeries(
     sourceId: string,
@@ -1257,7 +1340,7 @@ export class HealthService {
    */
   private async computeCapacityReport(sourceId: string): Promise<CapacityReport> {
     const windowDays = numEnvDays();
-    const since = new Date(Date.now() - windowDays * 86_400_000);
+    const since = await this.metricWindowStart(sourceId, windowDays);
     const source = await this.sources.get(sourceId);
     // Cluster spec from the most recent scan (Atlas-kind sources carry it in facts).
     let spec: ClusterSpec | undefined;
@@ -1465,6 +1548,7 @@ export class HealthService {
       summarize,
       store: this.scans,
       emitEvents: opts.emitEvents,
+      augmentFacts: (facts) => this.attachLogFacts(source, facts),
     });
     await this.audit.record({
       action: "scan.run",
@@ -1475,6 +1559,63 @@ export class HealthService {
     // (Atlas only for now). Never let this fail the scan.
     void this.collectAndStoreHistory(source).catch(() => undefined);
     return result;
+  }
+
+  /**
+   * Give a live scan's facts mongod.log signals (live collectors don't produce
+   * them). Preference order:
+   *   1. an uploaded mongod.log → carry its signals forward from the last scan;
+   *   2. Atlas Admin API credentials → download recent logs for every cluster
+   *      host, re-fetching at most every PS_AGENT_ATLAS_LOG_REFRESH_MIN minutes
+   *      (default 60) and otherwise reusing the last fetch.
+   */
+  private async attachLogFacts(source: Source, facts: CollectedFacts): Promise<void> {
+    if (facts.log) return;
+    const metas = await this.scans.listScans(source.id);
+    const prev = metas[0] ? await this.scans.getScan(metas[0].id) : null;
+    const prevLog = prev?.facts.log;
+
+    const uploaded = source.attachments?.mongodLog && source.attachments.mongodLog.origin !== "atlasApi";
+    if (uploaded) {
+      if (prevLog && prevLog.origin !== "atlasApi") facts.log = prevLog;
+      return;
+    }
+    if (!source.atlas) return;
+
+    const refreshMin = Number(process.env.PS_AGENT_ATLAS_LOG_REFRESH_MIN ?? 60);
+    const prevAt = prevLog?.origin === "atlasApi" && prevLog.fetchedAt ? Date.parse(prevLog.fetchedAt) : NaN;
+    if (Number.isFinite(prevAt) && Date.now() - prevAt < Math.max(0, refreshMin) * 60_000) {
+      facts.log = prevLog;
+      return;
+    }
+
+    const hours = Number(process.env.PS_AGENT_ATLAS_LOG_HOURS ?? 24);
+    const warnings: string[] = [];
+    const got = await new AtlasCollector(source).collectMongodLogs(warnings, { hours });
+    for (const w of warnings) facts.warnings.push(w);
+    if (!got) {
+      // Keep the previous fetch rather than dropping log signals on a transient failure.
+      if (prevLog?.origin === "atlasApi") facts.log = prevLog;
+      return;
+    }
+    facts.log = {
+      ...got.parsed.log,
+      origin: "atlasApi",
+      hosts: got.hosts,
+      fetchedAt: new Date().toISOString(),
+    };
+
+    // Persist slow-query signals + the attachment marker, as an upload would.
+    const fresh = (await this.sources.get(source.id)) ?? source;
+    const signals = got.parsed.slowQueryLines.length > 0 ? aggregateSlowQueries(got.parsed.slowQueryLines) : [];
+    await this.sources.upsert(
+      this.markAttachment(signals.length ? { ...fresh, logQuerySignals: signals } : fresh, "mongodLog", "atlasApi"),
+    );
+    await this.audit.record({
+      action: "scan.run",
+      sourceId: source.id,
+      detail: { atlasLogs: true, hosts: got.hosts.length, lines: got.parsed.log.totalLines, hours },
+    });
   }
 
   /**

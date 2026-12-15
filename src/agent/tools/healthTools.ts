@@ -200,7 +200,7 @@ export function buildHealthTools(service: HealthService) {
 
   const getMetricTrend = tool(
     async ({ sourceId, metric, days }) => {
-      const since = new Date(Date.now() - (days ?? 14) * 86_400_000);
+      const since = await service.metricWindowStart(sourceId, days ?? 14);
       const points = await service.getMetricSeries(sourceId, metric, { since });
       if (points.length === 0) return JSON.stringify({ metric, points: 0, note: "no data" });
       const first = points[0]!;

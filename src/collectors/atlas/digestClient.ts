@@ -25,11 +25,22 @@ export class DigestClient {
 
   /** GET a URL with digest auth, returning parsed JSON. */
   async getJson<T = unknown>(url: string, headers: Record<string, string> = {}): Promise<T> {
+    const res = await this.get(url, headers);
+    return (await res.json()) as T;
+  }
+
+  /**
+   * GET a URL with digest auth and return the raw (ok) Response, so callers can
+   * stream non-JSON bodies (e.g. gzip log downloads) without buffering them.
+   */
+  async get(url: string, headers: Record<string, string> = {}): Promise<Response> {
     const first = await this.fetchImpl(url, { headers });
     if (first.status !== 401) {
       if (!first.ok) throw await httpError(first, url);
-      return (await first.json()) as T;
+      return first;
     }
+    // Drain the challenge body so the connection can be reused.
+    await first.arrayBuffer().catch(() => undefined);
 
     const challenge = first.headers.get("www-authenticate");
     if (!challenge || !/digest/i.test(challenge)) {
@@ -41,7 +52,7 @@ export class DigestClient {
       headers: { ...headers, Authorization: authHeader },
     });
     if (!second.ok) throw await httpError(second, url);
-    return (await second.json()) as T;
+    return second;
   }
 
   private buildAuthHeader(

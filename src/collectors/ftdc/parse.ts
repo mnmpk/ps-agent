@@ -3,11 +3,17 @@ import type {
   ConnectionStats,
   HostInfo,
   MetricSeries,
+  NodeInfo,
   OpCounters,
+  OsFacts,
+  ReplMember,
+  ReplSetStatus,
   ServerStatus,
+  StorageFacts,
   Topology,
   WiredTigerCache,
 } from "../../core/types.js";
+import { normalizeDefaultWriteConcern, normalizeStartupOptions } from "../../core/configFacts.js";
 import { decodeFtdc, type FtdcChunk } from "./decode.js";
 import { bucketPoints, defaultBucketMs, aggForMetric } from "./downsample.js";
 
@@ -151,18 +157,53 @@ function buildFacts(
     tickets,
     globalLockQueue,
     security,
+    defaultWriteConcern: normalizeDefaultWriteConcern((metadata as any)?.getDefaultRWConcern),
+    encryptionAtRest: ear((lastChunk.reference as any)?.serverStatus?.encryptionAtRest?.encryptionEnabled),
   };
 
   const hostInfo = buildHostInfo(hostInfoRaw);
-  const topology = deriveTopology(version, hostInfoRaw);
+  const replSetStatus = buildReplSetStatus(lastChunk.reference);
+  const clusterRole: string | undefined = parsed.sharding?.clusterRole;
+  const topology = deriveTopology(version, replSetStatus, parsed.replication?.replSetName);
+  const storage = buildStorage(lastChunk, parsed.storage?.dbPath);
+  const os = buildOsFacts(metadata, hostInfoRaw);
+  const serverParameters = buildServerParameters(parsed);
+  const sampledAt = lastChunk.timestamps[lastChunk.sampleCount - 1];
+  const selfHost = (lastChunk.reference as any)?.serverStatus?.host as string | undefined;
+  serverStatus.host = selfHost ?? serverStatus.host;
+  serverStatus.processName = ((lastChunk.reference as any)?.serverStatus?.process as string | undefined) ?? "mongod";
+
+  const node: NodeInfo = {
+    host: selfHost ?? host(metadata) ?? "unknown",
+    hostname: hostInfo?.hostname,
+    version: version !== "unknown" ? version : undefined,
+    process: serverStatus.processName,
+    stateStr: replSetStatus?.myStateStr,
+    replSetName: replSetStatus?.set ?? parsed.replication?.replSetName,
+    clusterRole,
+    cpuCores: hostInfo?.cpuCores,
+    memSizeMB: hostInfo?.memSizeMB,
+    os: hostInfo?.os,
+    diskUsedBytes: storage?.fsUsedBytes,
+    diskTotalBytes: storage?.fsTotalBytes,
+    uptimeSec: serverStatus.uptimeSec || undefined,
+    sampledAt: sampledAt != null ? new Date(sampledAt).toISOString() : undefined,
+    origin: "ftdc",
+  };
 
   if (!metadata) warnings.push("FTDC: no type-0 metadata document; facts are from metric samples only.");
 
   return {
-    collectedAt: new Date(lastChunk.timestamps[lastChunk.sampleCount - 1] ?? Date.now()),
+    collectedAt: new Date(sampledAt ?? Date.now()),
     topology,
     serverStatus,
+    replSetStatus,
     hostInfo,
+    storage,
+    os,
+    serverParameters,
+    startupOptions: metadata?.getCmdLineOpts ? normalizeStartupOptions(metadata.getCmdLineOpts) : undefined,
+    nodes: [node],
     collectionMethod: "offline",
     warnings,
   };
@@ -191,6 +232,7 @@ function buildTickets(ss: Record<string, number>): ServerStatus["tickets"] {
 function buildHostInfo(raw: any): HostInfo | undefined {
   const system = raw?.system ?? {};
   const os = raw?.os ?? {};
+  const extra = raw?.extra ?? {};
   if (!system.hostname && !system.memSizeMB && !system.numCores) return undefined;
   return {
     hostname: system.hostname,
@@ -198,15 +240,140 @@ function buildHostInfo(raw: any): HostInfo | undefined {
     memSizeMB: system.memSizeMB ?? system.memLimitMB,
     os: os.name ? `${os.name}${os.version ? " " + os.version : ""}` : undefined,
     numaEnabled: system.numaEnabled,
-    extra: raw?.extra && typeof raw.extra === "object" ? raw.extra : undefined,
+    physicalCores: system.numPhysicalCores,
+    cpuSockets: system.numCpuSockets,
+    cpuArch: system.cpuArch,
+    kernelVersion: typeof extra.kernelVersion === "string" ? extra.kernelVersion : undefined,
+    extra: raw?.extra && typeof raw.extra === "object" ? stripMountInfo(raw.extra) : undefined,
   };
 }
 
-function deriveTopology(version: string, hostInfoRaw: any): Topology {
-  // FTDC alone can't always tell replset membership; default to standalone and
-  // let a companion getMongoData import refine it. If replSetGetStatus data is
-  // present in future, this can be extended.
-  void hostInfoRaw;
+/** hostInfo.extra minus the (large, path-revealing) mountInfo table. */
+function stripMountInfo(extra: Record<string, unknown>): Record<string, unknown> {
+  const { mountInfo: _m, ...rest } = extra;
+  void _m;
+  return rest;
+}
+
+/**
+ * replSetGetStatus is captured in every FTDC metric chunk's reference document
+ * (full BSON, strings included), so the latest chunk gives the node's view of
+ * the whole replica set: member names, states, health, optimes, ping.
+ * Votes/priority aren't in status; default them like getMongoData does.
+ */
+function buildReplSetStatus(reference: Record<string, unknown>): ReplSetStatus | undefined {
+  const rs = (reference as any)?.replSetGetStatus;
+  if (!rs || typeof rs !== "object" || !Array.isArray(rs.members) || typeof rs.set !== "string") return undefined;
+  const members: ReplMember[] = rs.members
+    .filter((m: any) => m && typeof m.name === "string")
+    .map((m: any) => ({
+      _id: Number(m._id ?? 0),
+      name: m.name,
+      health: Number(m.health) === 1 ? 1 : 0,
+      state: Number(m.state ?? 6),
+      stateStr: typeof m.stateStr === "string" ? m.stateStr : stateToStr(Number(m.state ?? 6)),
+      uptimeSec: Number(m.uptime ?? 0),
+      optimeDate: m.optimeDate instanceof Date ? m.optimeDate : m.optimeDate ? new Date(m.optimeDate) : undefined,
+      pingMs: typeof m.pingMs === "number" ? m.pingMs : undefined,
+      self: Boolean(m.self),
+      votes: typeof m.votes === "number" ? m.votes : 1,
+      priority: typeof m.priority === "number" ? m.priority : 1,
+      arbiterOnly: Number(m.state) === 7 || undefined,
+    }));
+  if (members.length === 0) return undefined;
+  // FTDC member docs often lack `self`; infer it from the node's own state.
+  if (!members.some((m) => m.self)) {
+    const selfName = (reference as any)?.serverStatus?.host;
+    const me = members.find((m) => m.name === selfName);
+    if (me) me.self = true;
+  }
+  return {
+    set: rs.set,
+    myStateStr: typeof rs.myState === "number" ? stateToStr(rs.myState) : "UNKNOWN",
+    members,
+  };
+}
+
+function stateToStr(state: number): string {
+  const map: Record<number, string> = {
+    0: "STARTUP", 1: "PRIMARY", 2: "SECONDARY", 3: "RECOVERING", 5: "STARTUP2",
+    6: "UNKNOWN", 7: "ARBITER", 8: "DOWN", 9: "ROLLBACK", 10: "REMOVED",
+  };
+  return map[state] ?? `STATE_${state}`;
+}
+
+/**
+ * Data-partition usage from systemMetrics.mounts (keyed by mount point): the
+ * mount containing dbPath (longest matching mount-point prefix), else the
+ * largest mount.
+ */
+function buildStorage(chunk: FtdcChunk, dbPath: string | undefined): StorageFacts | undefined {
+  const mounts = (chunk.reference as any)?.systemMetrics?.mounts;
+  if (!mounts || typeof mounts !== "object") return undefined;
+  const last = chunk.sampleCount - 1;
+  const val = (p: string) => {
+    const i = chunk.paths.indexOf(p);
+    return i >= 0 ? chunk.values[i]![last] : undefined;
+  };
+  let best: string | undefined;
+  if (dbPath) {
+    for (const m of Object.keys(mounts)) {
+      const prefix = m.endsWith("/") ? m : m + "/";
+      if ((dbPath === m || dbPath.startsWith(prefix)) && (!best || m.length > best.length)) best = m;
+    }
+  }
+  if (!best) {
+    let cap = -1;
+    for (const m of Object.keys(mounts)) {
+      const c = val(`systemMetrics.mounts.${m}.capacity`) ?? 0;
+      if (c > cap) { cap = c; best = m; }
+    }
+  }
+  if (!best) return undefined;
+  const capacity = val(`systemMetrics.mounts.${best}.capacity`);
+  const available = val(`systemMetrics.mounts.${best}.available`);
+  if (capacity == null || available == null || capacity <= 0) return undefined;
+  return { fsTotalBytes: capacity, fsUsedBytes: Math.max(0, capacity - available) };
+}
+
+/**
+ * OS limits FTDC captures in its metadata: ulimits (open files / processes) and
+ * the kernel file-handle max. Only fields FTDC actually has; mdiag still owns
+ * sysctls/THP/readahead/SELinux. NUMA comes via hostInfo.numaEnabled.
+ */
+function buildOsFacts(metadata: Record<string, unknown> | null, hostInfoRaw: any): OsFacts | undefined {
+  const ul = (metadata as any)?.ulimits;
+  const fds = ul?.fileDescriptors?.soft;
+  const procs = ul?.processes?.soft;
+  const numa = hostInfoRaw?.system?.numaEnabled;
+  if (typeof fds !== "number" && typeof procs !== "number" && typeof numa !== "boolean") return undefined;
+  return {
+    openFilesLimit: typeof fds === "number" && fds >= 0 ? fds : undefined,
+    maxProcessesLimit: typeof procs === "number" && procs >= 0 ? procs : undefined,
+    numa: typeof numa === "boolean" ? numa : undefined,
+    hostname: hostInfoRaw?.system?.hostname,
+  };
+}
+
+/** Config-file options that the risk evaluators read as server parameters. */
+function buildServerParameters(parsed: any): Record<string, unknown> | undefined {
+  const out: Record<string, unknown> = {};
+  const sp = parsed?.setParameter;
+  if (sp && typeof sp === "object") Object.assign(out, sp);
+  const tlsMode = parsed?.net?.tls?.mode ?? parsed?.net?.ssl?.mode;
+  if (tlsMode != null) out.tlsMode = tlsMode;
+  const emrc = parsed?.replication?.enableMajorityReadConcern;
+  if (emrc != null) out.enableMajorityReadConcern = emrc;
+  return Object.keys(out).length ? out : undefined;
+}
+
+function deriveTopology(version: string, repl: ReplSetStatus | undefined, replSetName: string | undefined): Topology {
+  if (repl) {
+    return { type: "replicaSet", mongoVersion: version, setName: repl.set, nodeCount: repl.members.length };
+  }
+  if (replSetName) {
+    return { type: "replicaSet", mongoVersion: version, setName: replSetName, nodeCount: 1 };
+  }
   return { type: "standalone", mongoVersion: version, nodeCount: 1 };
 }
 
@@ -713,6 +880,10 @@ function sampleValues(chunk: FtdcChunk, sample: number, section: string): Record
     if (p.startsWith(prefix)) out[p.slice(prefix.length)] = chunk.values[i]![sample]!;
   }
   return out;
+}
+
+function ear(v: unknown): boolean | undefined {
+  return typeof v === "boolean" ? v : typeof v === "number" ? v !== 0 : undefined;
 }
 
 function num(v: unknown): number {

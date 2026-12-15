@@ -30,6 +30,13 @@ export interface MetricSeriesStore {
   listMetrics(sourceId: string): Promise<string[]>;
 
   /**
+   * Newest sample timestamp stored for a source (null if none). Query windows
+   * are anchored here rather than at "now" so offline imports of older data
+   * (FTDC from months ago) still fall inside the chart/capacity window.
+   */
+  latestTimestamp(sourceId: string): Promise<Date | null>;
+
+  /**
    * Distinct (processId, metric, units) series available for a source — used to
    * drive per-node charts (which nodes have which metrics). `processId` is "" when
    * a series has no node id. `units` is the stored unit string (also carries the

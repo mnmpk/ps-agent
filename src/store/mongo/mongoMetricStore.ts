@@ -11,14 +11,18 @@ interface MetricDoc {
   units: string;
   ts: Date;
   value: number;
+  /** When the point was stored — retention is measured from this, not `ts`. */
+  insertedAt?: Date;
 }
 
 const TTL_DAYS = Number(process.env.PS_AGENT_METRIC_TTL_DAYS ?? 95);
 
 /**
  * MongoDB-backed metric series store. One document per data point, keyed by a
- * deterministic _id so repeated backfills are idempotent. A TTL index on `ts`
- * bounds storage (default ~95 days, slightly above the 90-day history window).
+ * deterministic _id so repeated backfills are idempotent. A TTL index on
+ * `insertedAt` bounds storage (default ~95 days after ingestion). Retention is
+ * deliberately NOT keyed on the sample time `ts`: offline imports (FTDC) are
+ * often months old, and a `ts` TTL would delete them as soon as they land.
  */
 export class MongoMetricStore implements MetricSeriesStore {
   private indexed = false;
@@ -28,7 +32,16 @@ export class MongoMetricStore implements MetricSeriesStore {
     const c = db.collection<MetricDoc>("metric_series");
     if (!this.indexed) {
       await c.createIndex({ sourceId: 1, metric: 1, processId: 1, ts: 1 });
-      await c.createIndex({ ts: 1 }, { expireAfterSeconds: TTL_DAYS * 24 * 3600 });
+      // Migrate: an earlier version put the TTL on `ts`, which purged imported
+      // historical FTDC immediately. Drop it in favour of `insertedAt`.
+      const existing = await c.indexes().catch(() => []);
+      for (const ix of existing) {
+        const keys = Object.keys(ix.key ?? {});
+        if (ix.expireAfterSeconds != null && keys.length === 1 && keys[0] === "ts" && ix.name) {
+          await c.dropIndex(ix.name).catch(() => undefined);
+        }
+      }
+      await c.createIndex({ insertedAt: 1 }, { expireAfterSeconds: TTL_DAYS * 24 * 3600 });
       this.indexed = true;
     }
     return c;
@@ -43,6 +56,7 @@ export class MongoMetricStore implements MetricSeriesStore {
   ): Promise<number> {
     if (points.length === 0) return 0;
     const coll = await this.coll();
+    const insertedAt = new Date();
     const ops: AnyBulkWriteOperation<MetricDoc>[] = points.map((p) => {
       const id = `${sourceId}|${processId ?? ""}|${metric}|${p.ts.getTime()}`;
       return {
@@ -58,6 +72,8 @@ export class MongoMetricStore implements MetricSeriesStore {
               ts: p.ts,
               value: p.value,
             },
+            // Re-importing refreshes retention for points already stored.
+            $set: { insertedAt },
           },
           upsert: true,
         },
@@ -92,6 +108,16 @@ export class MongoMetricStore implements MetricSeriesStore {
   async listMetrics(sourceId: string): Promise<string[]> {
     const coll = await this.coll();
     return (await coll.distinct("metric", { sourceId })) as string[];
+  }
+
+  async latestTimestamp(sourceId: string): Promise<Date | null> {
+    const coll = await this.coll();
+    const doc = await coll
+      .find({ sourceId }, { projection: { ts: 1 } })
+      .sort({ ts: -1 })
+      .limit(1)
+      .next();
+    return doc?.ts ? new Date(doc.ts) : null;
   }
 
   async listSeries(sourceId: string): Promise<Array<{ processId: string; metric: string; units: string }>> {

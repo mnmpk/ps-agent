@@ -14,6 +14,10 @@ import type {
 import { DigestClient } from "./digestClient.js";
 import { tierInfo } from "../../capacity/tierTable.js";
 import { planHistory, type HistoryPlan } from "../../capacity/historyBudget.js";
+import { MongodLogAccumulator, type ParsedMongodLog } from "../mongodlog/parse.js";
+import { createGunzip } from "node:zlib";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 
 /** Metrics pulled as HISTORY (time series) for capacity/trend analysis. */
 const HISTORY_METRICS = [
@@ -47,6 +51,8 @@ const DISK_HISTORY_METRICS = [
 const DEFAULT_BASE_URL = "https://cloud.mongodb.com";
 /** Atlas Admin API resource version (Accept header). */
 const API_VERSION = "2023-11-15";
+/** Resource version for the gzip log-download endpoint (needs a +gzip Accept). */
+const LOG_API_VERSION = "2023-02-01";
 
 /**
  * Metrics we request per process; chosen to feed the Atlas health checks.
@@ -135,7 +141,7 @@ export class AtlasCollector implements Collector {
 
   // --- collection steps ----------------------------------------------------
 
-  private async collectProcesses(warnings: string[]): Promise<AtlasProcess[]> {
+  private async collectProcesses(warnings: string[], withMeasurements = true): Promise<AtlasProcess[]> {
     const url = this.api(`/groups/${this.projectId}/processes`);
     const resp = await this.client.getJson<{ results?: any[] }>(url, this.headers());
     let results = resp.results ?? [];
@@ -154,11 +160,13 @@ export class AtlasCollector implements Collector {
         replicaSetName: p.replicaSetName,
         measurements: [],
       };
-      proc.measurements = await this.safe(
-        () => this.collectMeasurements(proc.id),
-        warnings,
-        `measurements for ${proc.id}`,
-      ) ?? [];
+      if (withMeasurements) {
+        proc.measurements = await this.safe(
+          () => this.collectMeasurements(proc.id),
+          warnings,
+          `measurements for ${proc.id}`,
+        ) ?? [];
+      }
       processes.push(proc);
     }
     return processes;
@@ -258,6 +266,60 @@ export class AtlasCollector implements Collector {
   }
 
   /**
+   * Download recent mongod/mongos logs for every process in the cluster via the
+   * Atlas Admin API (`GET /groups/{g}/clusters/{host}/logs/{mongodb|mongos}.gz`)
+   * and distill them with the same parser used for uploaded mongod.log files.
+   * Each host's gzip is streamed (gunzip → line-by-line), never buffered whole.
+   *
+   * Returns null when no host log could be read (e.g. M0/Flex/Serverless tiers,
+   * or a key without the Project Cluster Log Viewer / Data Access role); per-host
+   * failures are appended to `warnings`.
+   */
+  async collectMongodLogs(
+    warnings: string[],
+    opts: { hours?: number; maxSlowQueryLines?: number } = {},
+  ): Promise<{ parsed: ParsedMongodLog; hosts: string[] } | null> {
+    const processes = await this.safe(() => this.collectProcesses([], false), warnings, "log processes");
+    if (!processes || processes.length === 0) return null;
+
+    const hours = opts.hours && opts.hours > 0 ? opts.hours : 24;
+    const end = Math.floor(Date.now() / 1000);
+    const start = end - Math.round(hours * 3600);
+    // One log per (hostname, logName); Atlas hostnames are unique per process.
+    const targets = new Map<string, { host: string; logName: "mongodb" | "mongos" }>();
+    for (const p of processes) {
+      const logName = /MONGOS/.test(p.typeName) ? "mongos" : "mongodb";
+      targets.set(`${p.hostname}|${logName}`, { host: p.hostname, logName });
+    }
+
+    const acc = new MongodLogAccumulator(opts.maxSlowQueryLines ?? 20_000);
+    const hostsRead: string[] = [];
+    await Promise.all(
+      [...targets.values()].map(async ({ host, logName }) => {
+        const url = this.api(
+          `/groups/${this.projectId}/clusters/${encodeURIComponent(host)}/logs/${logName}.gz?startDate=${start}&endDate=${end}`,
+        );
+        const ok = await this.safe(
+          async () => {
+            const res = await this.client.get(url, { Accept: `application/vnd.atlas.${LOG_API_VERSION}+gzip` });
+            await streamLogLines(res, (line) => acc.addLine(line));
+            return true;
+          },
+          warnings,
+          `${logName} log for ${host}`,
+        );
+        if (ok) hostsRead.push(host);
+      }),
+    );
+
+    if (hostsRead.length === 0 || !acc.hasLines) {
+      if (hostsRead.length > 0) warnings.push(`Atlas logs for the last ${hours}h contained no structured log lines.`);
+      return null;
+    }
+    return { parsed: acc.finish(), hosts: hostsRead.sort() };
+  }
+
+  /**
    * Pull historical metric series (host + disk) for every process, within a
    * budgeted window. Returns typed series ready to persist. The budget plan's
    * warnings (coarsening/shortening) are appended to `warnings`.
@@ -349,6 +411,31 @@ export class AtlasCollector implements Collector {
 
 // --- pure helpers (exported for testing) -----------------------------------
 
+/**
+ * Stream a gzip'd log Response line-by-line into `onLine`. Tolerates an
+ * already-decompressed body (some proxies strip Content-Encoding handling) by
+ * sniffing the gzip magic bytes.
+ */
+export async function streamLogLines(res: Response, onLine: (line: string) => void): Promise<void> {
+  if (!res.body) return;
+  const raw = Readable.fromWeb(res.body as import("node:stream/web").ReadableStream<Uint8Array>);
+  const iter = raw[Symbol.asyncIterator]();
+  const first = await iter.next();
+  if (first.done) return;
+  const head = Buffer.from(first.value as Uint8Array);
+  const isGzip = head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b;
+  const rest = Readable.from((async function* () {
+    yield head;
+    for (;;) {
+      const n = await iter.next();
+      if (n.done) return;
+      yield Buffer.from(n.value as Uint8Array);
+    }
+  })());
+  const text = isGzip ? rest.pipe(createGunzip()) : rest;
+  const rl = createInterface({ input: text, crlfDelay: Infinity });
+  for await (const line of rl) onLine(line);
+}
 /** Convert an Atlas measurement (name/units/dataPoints[]) into a MetricSeries. */
 export function toSeries(
   sourceId: string,

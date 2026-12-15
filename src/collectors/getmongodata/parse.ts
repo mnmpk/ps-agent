@@ -11,6 +11,7 @@ import type {
   Topology,
   WiredTigerCache,
 } from "../../core/types.js";
+import { normalizeDefaultWriteConcern, normalizeReplSetConfig, normalizeStartupOptions } from "../../core/configFacts.js";
 
 /**
  * Parses the output of MongoDB's getMongoData.js support script into our
@@ -73,6 +74,13 @@ export function parseGetMongoData(raw: string): ParsedGetMongoData {
   const replRaw = get("replicaset_info", "replica_status") ?? getByLabel("replica_status");
   const replCfgRaw = get("replicaset_info", "replica_set_config") ?? getByLabel("replica_set_config");
   const replSetStatus = replRaw ? parseReplSetStatus(replRaw, replCfgRaw) : undefined;
+  if (replSetStatus) {
+    replSetStatus.config = replCfgRaw ? normalizeReplSetConfig(replCfgRaw) : undefined;
+    // replica_info carries the oplog window (timeDiffHours = first→last entry).
+    const replInfo = get("replicaset_info", "replica_info") ?? getByLabel("replica_info");
+    if (typeof replInfo?.timeDiffHours === "number") replSetStatus.oplogWindowHours = replInfo.timeDiffHours;
+  }
+  const startupOptions = cmdLineRaw ? normalizeStartupOptions(cmdLineRaw) : undefined;
 
   const topology = deriveTopology(serverStatus, replSetStatus, buildInfoRaw);
 
@@ -95,6 +103,7 @@ export function parseGetMongoData(raw: string): ParsedGetMongoData {
       storage,
       hostInfo,
       serverParameters,
+      startupOptions,
       collectionMethod: "offline",
       warnings,
     },
@@ -226,6 +235,8 @@ function parseServerStatus(raw: any, cmdLineOpts: any): ServerStatus {
     tickets,
     globalLockQueue,
     security,
+    defaultWriteConcern: normalizeDefaultWriteConcern(raw.defaultRWConcern),
+    encryptionAtRest: typeof raw.encryptionAtRest?.encryptionEnabled === "boolean" ? raw.encryptionAtRest.encryptionEnabled : undefined,
   };
 }
 
@@ -330,22 +341,33 @@ function parseDataInfo(
 }
 
 function parseIndexStats(entries: GmdEntry[], warnings: string[]): IndexUsage[] {
+  void warnings;
   const out: IndexUsage[] = [];
-  const idxEntries = entries.filter(
-    (e) => e.section === "data_info" && e.subsection === "index_stats",
-  );
-  for (const e of idxEntries) {
+  // index_stats entries carry no namespace; getMongoData emits them right after
+  // the collection's collection_stats entry (which has `ns`), so track the most
+  // recent ns in document order.
+  let currentNs = "";
+  for (const e of entries) {
+    if (e.section !== "data_info") continue;
+    if (e.subsection?.startsWith("collection_stats")) {
+      const ns = ejson(e.output)?.ns;
+      currentNs = typeof ns === "string" ? ns : "";
+      continue;
+    }
+    if (e.subsection !== "index_stats") continue;
     const res = ejson(e.output);
     const batch = res?.cursor?.firstBatch;
     if (!Array.isArray(batch)) continue;
-    // We don't always have db/collection on the grouped output; best-effort.
+    const dot = currentNs.indexOf(".");
+    const nsDb = dot > 0 ? currentNs.slice(0, dot) : "";
+    const nsColl = dot > 0 ? currentNs.slice(dot + 1) : "";
     for (const shape of batch) {
       const keys = shape.key ?? {};
       const stats = Array.isArray(shape.stats) ? shape.stats : [];
       const ops = stats.reduce((sum: number, s: any) => sum + (s.accesses ?? 0), 0);
       out.push({
-        db: shape.db ?? "",
-        collection: shape.collection ?? "",
+        db: shape.db ?? nsDb,
+        collection: shape.collection ?? nsColl,
         name: Object.keys(keys).map((k) => `${k}_${keys[k]}`).join("_") || "unknown",
         ops,
         keys,

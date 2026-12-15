@@ -57,6 +57,46 @@ export interface ReplSetStatus {
   members: ReplMember[];
   /** Seconds of oplog retained (first→last entry), if known. */
   oplogWindowHours?: number;
+  /** Replica-set config settings (replSetGetConfig), when available. */
+  config?: ReplSetConfigFacts;
+}
+
+/** Selected replSetGetConfig fields that config-risk checks read. */
+export interface ReplSetConfigFacts {
+  protocolVersion?: number;
+  writeConcernMajorityJournalDefault?: boolean;
+  settings?: {
+    chainingAllowed?: boolean;
+    heartbeatIntervalMillis?: number;
+    heartbeatTimeoutSecs?: number;
+    electionTimeoutMillis?: number;
+    catchUpTimeoutMillis?: number;
+    catchUpTakeoverDelayMillis?: number;
+    getLastErrorDefaults?: Record<string, unknown>;
+    getLastErrorModes?: Record<string, unknown>;
+  };
+  /** Member tags by host (e.g. { dc: "DC1" }) — used to infer data-center layout. */
+  memberTags?: Record<string, Record<string, string>>;
+}
+
+/**
+ * Selected startup options (getCmdLineOpts.parsed), normalized across the
+ * direct / getMongoData / FTDC sources. Only what the risk checks need.
+ */
+export interface StartupOptions {
+  tlsMode?: string;
+  tlsDisabledProtocols?: string[];
+  tlsAllowConnectionsWithoutCertificates?: boolean;
+  auditLogEnabled?: boolean;
+  auditLogDestination?: string;
+  logDestination?: string;
+  logRotate?: string;
+  logAppend?: boolean;
+  journalEnabled?: boolean;
+  encryptionEnabled?: boolean;
+  enableMajorityReadConcern?: boolean;
+  clusterRole?: string;
+  replSetName?: string;
 }
 
 export interface ConnectionStats {
@@ -103,6 +143,10 @@ export interface ServerStatus {
     authEnabled: boolean;
     tlsEnabled: boolean;
   };
+  /** serverStatus.encryptionAtRest.encryptionEnabled (Enterprise only; absent elsewhere). */
+  encryptionAtRest?: boolean;
+  /** Cluster-wide default write concern (serverStatus.defaultRWConcern / getDefaultRWConcern). */
+  defaultWriteConcern?: { w?: string | number; j?: boolean; source?: string };
 }
 
 export interface IndexUsage {
@@ -194,6 +238,31 @@ export interface LogFacts {
   mongoVersion?: string;
   /** Most frequent distinct error/fatal messages (top few), for findings. */
   topErrors?: Array<{ msg: string; count: number; sample?: string }>;
+  /** Client drivers seen in "client metadata" lines (name + version → connections). */
+  drivers?: Array<{ name: string; version: string; count: number }>;
+  /** Application names seen in client metadata (top few). */
+  appNames?: Array<{ name: string; count: number }>;
+  /** TLS warnings: "IP Address in the DNS Name field" (23237). */
+  tlsIpInDnsNameCount?: number;
+  /** TLS warnings: "Client connecting with server's own TLS certificate" (23236). */
+  tlsServerOwnCertCount?: number;
+  /** Deprecation warnings (deprecated commands/options), top few by count. */
+  deprecations?: Array<{ msg: string; count: number }>;
+  /** Slow queries that used a COLLSCAN, and the top namespaces. */
+  collscanCount?: number;
+  collscanNamespaces?: Array<{ ns: string; count: number }>;
+  /** Slow findAndModify operations. */
+  findAndModifySlowCount?: number;
+  /** Slow ops running ≥ 10s that had no maxTimeMS. */
+  longOpsWithoutMaxTimeMS?: number;
+  /** "Log rotation initiated" lines seen. */
+  logRotationCount?: number;
+  /** Where the log came from: an uploaded file (default) or the Atlas Admin API. */
+  origin?: "upload" | "atlasApi";
+  /** Hosts whose logs were read (Atlas API fetch covers every cluster process). */
+  hosts?: string[];
+  /** When the log was obtained (ISO); used to throttle Atlas API re-fetches. */
+  fetchedAt?: string;
   /** Non-fatal parse notes (e.g. lines skipped, legacy format detected). */
   warnings?: string[];
 }
@@ -205,8 +274,43 @@ export interface HostInfo {
   memSizeMB?: number;
   os?: string;
   numaEnabled?: boolean;
+  /** Physical cores / sockets / architecture / kernel (hostInfo.system / .extra). */
+  physicalCores?: number;
+  cpuSockets?: number;
+  cpuArch?: string;
+  kernelVersion?: string;
   /** hostInfo.extra (Linux: readahead etc.; otherwise misc). */
   extra?: Record<string, unknown>;
+}
+
+/**
+ * Per-node identity + hardware, one entry per physical node seen (e.g. one per
+ * host in a multi-node FTDC import). Lets the UI show cluster-wide hardware and
+ * role without a live connection.
+ */
+export interface NodeInfo {
+  /** host:port as the node reports it (serverStatus.host). */
+  host: string;
+  hostname?: string;
+  version?: string;
+  /** "mongod" | "mongos". */
+  process?: string;
+  /** Replica-set state at the node's latest sample (PRIMARY, SECONDARY, …). */
+  stateStr?: string;
+  replSetName?: string;
+  /** shardsvr / configsvr (from getCmdLineOpts sharding.clusterRole). */
+  clusterRole?: string;
+  cpuCores?: number;
+  memSizeMB?: number;
+  os?: string;
+  /** Data-partition usage (dbPath mount) at the latest sample. */
+  diskUsedBytes?: number;
+  diskTotalBytes?: number;
+  uptimeSec?: number;
+  /** When this node's info was sampled (ISO). */
+  sampledAt?: string;
+  /** Where it came from. */
+  origin?: "ftdc";
 }
 
 export interface Topology {
@@ -316,6 +420,21 @@ export interface MetricSeries {
   points: MetricPoint[];
 }
 
+/** Sharded-cluster layout, collected when connected to a mongos. */
+export interface ShardingFacts {
+  shards: Array<{
+    id: string;
+    /** Replica-set name from the shard's host string ("rs/h1,h2"), if any. */
+    rsName?: string;
+    hosts: string[];
+    draining?: boolean;
+  }>;
+  /** Config server replica set (from the shard map), if known. */
+  configServer?: { rsName?: string; hosts: string[] };
+  /** Active mongos routers (config.mongos, recently pinged). */
+  mongos?: Array<{ host: string; version?: string; lastPing?: Date }>;
+}
+
 /** Data-layer storage facts (available from MCP db-stats or the driver). */
 export interface StorageFacts {
   /** Filesystem usage for the data partition, if reported. */
@@ -337,6 +456,8 @@ export interface CollectedFacts {
   /** Present for direct/driver-based sources. */
   serverStatus?: ServerStatus;
   replSetStatus?: ReplSetStatus;
+  /** Shards / config servers / routers (when connected to a mongos). */
+  sharding?: ShardingFacts;
   indexUsage?: IndexUsage[];
   /** Present for Atlas sources. */
   atlas?: AtlasFacts;
@@ -344,8 +465,12 @@ export interface CollectedFacts {
   storage?: StorageFacts;
   /** Host hardware (RAM/cores) — from hostInfo (offline / enhanced direct). */
   hostInfo?: HostInfo;
+  /** Per-node identity/hardware across the cluster (e.g. from multi-node FTDC). */
+  nodes?: NodeInfo[];
   /** Selected server parameters (getParameter '*') for config-risk evaluation. */
   serverParameters?: Record<string, unknown>;
+  /** Selected startup options (getCmdLineOpts) for config-risk evaluation. */
+  startupOptions?: StartupOptions;
   /** OS/kernel tuning facts from an imported mdiag.sh export (Linux). */
   os?: OsFacts;
   /** Operational signals from an imported mongod.log file (structured JSON). */

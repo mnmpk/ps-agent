@@ -75,8 +75,11 @@ export class FileMetricStore implements MetricSeriesStore {
         if (!byTs.has(t)) added++;
         byTs.set(t, p.value);
       }
-      // Trim to retention window.
-      const cutoff = Date.now() - TTL_DAYS * 24 * 3600 * 1000;
+      // Trim to the retention window, anchored at the newest point in the
+      // series (not "now") so importing older offline data (FTDC from months
+      // ago) doesn't discard it on write.
+      const newest = Math.max(...byTs.keys());
+      const cutoff = newest - TTL_DAYS * 24 * 3600 * 1000;
       const merged = [...byTs.entries()]
         .filter(([t]) => t >= cutoff)
         .sort((a, b) => a[0] - b[0]) as Array<[number, number]>;
@@ -128,6 +131,16 @@ export class FileMetricStore implements MetricSeriesStore {
       if (metric) metrics.add(metric);
     }
     return [...metrics];
+  }
+
+  async latestTimestamp(sourceId: string): Promise<Date | null> {
+    const data = await this.read(sourceId);
+    let max = -Infinity;
+    for (const entry of Object.values(data.series)) {
+      const last = entry.points[entry.points.length - 1];
+      if (last && last[0] > max) max = last[0];
+    }
+    return Number.isFinite(max) ? new Date(max) : null;
   }
 
   async listSeries(sourceId: string): Promise<Array<{ processId: string; metric: string; units: string }>> {

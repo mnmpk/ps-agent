@@ -126,7 +126,9 @@ function hasInput(source: Source, facts: CollectedFacts | null): Record<InputKin
     },
     getMongoData: { has: !!source.attachments?.getMongoData, at: source.attachments?.getMongoData?.at },
     mdiag: {
-      has: !!source.attachments?.mdiag || !!facts?.os,
+      // FTDC also yields a few OS facts (ulimits/NUMA); only mdiag-specific ones count here.
+      has: !!source.attachments?.mdiag || !!(facts?.os && (facts.os.mdiagRef || facts.os.mdiagVersion ||
+        facts.os.swappiness != null || facts.os.transparentHugePages != null)),
       at: source.attachments?.mdiag?.at,
     },
     mongodLog: {
@@ -180,7 +182,10 @@ export function availabilityOf(
   for (const kind of allowed) {
     const state = inputs[kind];
     if (state.has) {
-      available.push({ kind, label: INPUT_LABELS[kind], at: state.at });
+      const viaAtlas =
+        kind === "mongodLog" &&
+        (source.attachments?.mongodLog?.origin === "atlasApi" || facts?.log?.origin === "atlasApi");
+      available.push({ kind, label: viaAtlas ? `${INPUT_LABELS[kind]} (via Atlas API)` : INPUT_LABELS[kind], at: state.at });
     } else {
       missing.push({
         kind,

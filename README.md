@@ -498,6 +498,14 @@ The Atlas collector gathers, per project:
 - **Measurements** (CPU, connections, query targeting, tickets, lock queue)
 - **Open alerts**
 - **Performance Advisor** suggested indexes
+- **mongod / mongos logs** (`GET /clusters/{host}/logs/mongodb.gz`) for every
+  process, when no mongod.log was uploaded. Streamed + parsed like an upload into
+  log signals (errors, elections, restarts, storage warnings…) and slow-query
+  signals. Fetched during server-side scans (dashboard / scheduler), at most
+  every `PS_AGENT_ATLAS_LOG_REFRESH_MIN` minutes (default 60), covering the last
+  `PS_AGENT_ATLAS_LOG_HOURS` hours (default 24). Needs the **Project Data Access
+  Read Only** (or Cluster Log Viewer) role; not available on M0/Flex/Serverless.
+  An uploaded mongod.log always takes precedence.
 
 All calls are read-only and authenticated with HTTP Digest. Set `ATLAS_BASE_URL`
 to point at a non-default endpoint (e.g. a gov/region cloud).
@@ -813,11 +821,25 @@ Add a new check: create a function and call `register({...})` in a file under
 
 ### TODO/Bugs
 1. ~~Cannot recognize mdiag output~~ — fixed (section-vocabulary classifier)
-2. Disable "add deployment" button after click to avoid multiple add, show upload progress or make it background
-3. monogd.log can be obtained via atlas admin API if upload is missing.
-4. topology graph
+2. ~~Disable "add deployment" button after click to avoid multiple add, show upload progress~~ — done
+   (button disabled + "Adding…" while in flight, survives SSE re-renders; XHR upload % →
+   "analyzing on server…" → "Scanning…"; detail-page Import buttons also locked during upload)
+3. ~~monogd.log can be obtained via atlas admin API if upload is missing.~~ — done (live
+   scans of Atlas-API sources download + parse each host's log; see "Atlas sources")
+4. ~~topology graph~~ — done (detail-page SVG diagram built from replSetGetStatus,
+   mongos listShards/getShardMap/config.mongos, or Atlas processes; role/health/lag
+   per node, group notes like no-PRIMARY / even voters / draining)
 5. ~~metrics charts like x-ray~~ — done (per-node FTDC Metrics panel, inline SVG)
-6. host/cluster info from FTDC?
+6. ~~host/cluster info from FTDC?~~ — done (FTDC now yields the replica-set view from
+   replSetGetStatus → topology/diagram, dbPath disk usage, ulimits/NUMA, config params
+   (tlsMode, enableMajorityReadConcern, setParameter), and a per-node "Nodes" table —
+   role, version, cores, RAM, data disk, uptime, OS — across every imported node)
 7. ~~check sub-folder recursively for import~~ — done (dashboard "Import folder…"
    recurses via `webkitdirectory`; CLI `--dir` already walks subfolders)
-8. review the risk catalog, there should be more risk that can be match after adding more logs collectors
+8. ~~review the risk catalog, there should be more risk that can be match after adding more logs collectors~~ — done
+   (deterministic coverage 19 → 54 of 81 catalog risks. New facts: replica-set config
+   (chaining, settings, getLastErrorDefaults, member tags), startup options (TLS mode /
+   disabledProtocols, auditLog, journaling, log destination), default write concern,
+   oplog window, EAR; mongod.log drivers, TLS cert warnings, deprecations, COLLSCAN,
+   findAndModify, long reads w/o maxTimeMS, log rotation. EOL now uses lifecycle dates.
+   The remaining 27 are process/organizational risks — left for manual / LLM review)

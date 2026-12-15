@@ -238,7 +238,7 @@
       "probability": "",
       "impact": "",
       "name": "The failure of the reports database aging script after upgrading to MongoDB 6.0 can result in outdated data accumulation, impacting database performance, storage efficiency, and reporting accuracy.",
-      "description": "The data size of the reports database might be growing more than anticipated.\r\n Reports database ageing script has broken after the upgrade to 6.0. The initial discussion on a call with HSBC seems referring at a driver compatibility issue.",
+      "description": "The data size of the reports database might be growing more than anticipated.\r\n Reports database ageing script has broken after the upgrade to 6.0. The initial discussion on a call with customer seems referring at a driver compatibility issue.",
       "recommendation": ""
     },
     {
@@ -308,7 +308,7 @@
       "probability": "Likely",
       "impact": "Minor",
       "name": "Short FTDC Retention: Short retention of Full Time Diagnostic Capture (FTDC) data limits the ability to analyze historical system performance during incidents.",
-      "description": "During Support case 01320969 investigation we had a clear problem in getting older FTDC logs from HSBC because they were aged out. We should have a strategy to collect and retain the FTDC and MongoDB logs for a longer period, store them somewhere maybe S3 bucket, so that when required we have them available",
+      "description": "During Support case 01320969 investigation we had a clear problem in getting older FTDC logs from customer because they were aged out. We should have a strategy to collect and retain the FTDC and MongoDB logs for a longer period, store them somewhere maybe S3 bucket, so that when required we have them available",
       "recommendation": "Extend storage/retention of FTDC to full 500MB"
     },
     {
@@ -418,7 +418,7 @@
       "probability": "Possible",
       "impact": "Severe",
       "name": "No EAR (Encryption At Rest) enabled may lead to unauthorised data access",
-      "description": "Encryption at rest is not enabled on HSBC WPB Services. While the on-prem services are at lower risk with the disks being hosted and managed by HSBC teams, cloud services use network attacked EBS volume.",
+      "description": "Encryption at rest is not enabled on customer WPB Services. While the on-prem services are at lower risk with the disks being hosted and managed by customer teams, cloud services use network attacked EBS volume.",
       "recommendation": ""
     },
     {
@@ -548,7 +548,7 @@
       "probability": "Likely",
       "impact": "Moderate",
       "name": "MongoDB Version 8.0 requires THP enabled for optimum Performance",
-      "description": "As HSBC prepares to Upgrade to version 8.0 , THP needs to be enabled for using the newest Google TcmAllocator - https://www.mongodb.com/docs/manual/administration/tcmalloc-performance/",
+      "description": "As customer prepares to Upgrade to version 8.0 , THP needs to be enabled for using the newest Google TcmAllocator - https://www.mongodb.com/docs/manual/administration/tcmalloc-performance/",
       "recommendation": ""
     },
     {
@@ -657,7 +657,7 @@
       "status": "",
       "probability": "",
       "impact": "Moderate",
-      "name": "HSBC expresses the desired to move to a simpler, smaller and manageable data model",
+      "name": "Customer expresses the desired to move to a simpler, smaller and manageable data model",
       "description": "The current complex data model may be causing performance issues and maintenance overhead, necessitating a redesign.",
       "recommendation": ""
     },
@@ -698,7 +698,7 @@
       "probability": "",
       "impact": "Moderate",
       "name": "PSA architecture used",
-      "description": "In a Primary-Secondary-Arbiter (PSA) architecture, if the data-bearing secondary node goes down, the primary retains data in cache waiting for the secondary to acknowledge. This can lead to severe memory pressure, performance degradation, and reduced data redundancy compared to a 3-node replica set. The HSBC CTO team recommend using a different pattern.",
+      "description": "In a Primary-Secondary-Arbiter (PSA) architecture, if the data-bearing secondary node goes down, the primary retains data in cache waiting for the secondary to acknowledge. This can lead to severe memory pressure, performance degradation, and reduced data redundancy compared to a 3-node replica set. The CTO team recommend using a different pattern.",
       "recommendation": ""
     },
     {

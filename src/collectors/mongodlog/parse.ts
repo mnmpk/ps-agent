@@ -68,6 +68,19 @@ export class MongodLogAccumulator {
   private parsedAny = false;
   private skipped = 0;
   private host: string | undefined;
+  private slowQueryLinesDropped = 0;
+  private readonly driverCounts = new Map<string, number>();
+  private readonly appCounts = new Map<string, number>();
+  private readonly deprecationCounts = new Map<string, number>();
+  private readonly collscanNs = new Map<string, number>();
+
+  /** @param maxSlowQueryLines cap on retained raw slow-query lines (memory bound). */
+  constructor(private readonly maxSlowQueryLines = Infinity) {}
+
+  /** True once at least one structured line has been parsed. */
+  get hasLines(): boolean {
+    return this.parsedAny;
+  }
 
   addLine(line: string): void {
     const trimmed = line.trim();
@@ -155,7 +168,49 @@ export class MongodLogAccumulator {
     // --- Slow queries → hand off to the capacity aggregator ---
     if (msg === "Slow query") {
       log.slowQueryCount++;
-      this.slowQueryLines.push(trimmed);
+      if (this.slowQueryLines.length < this.maxSlowQueryLines) this.slowQueryLines.push(trimmed);
+      else this.slowQueryLinesDropped++;
+      const plan = typeof attr["planSummary"] === "string" ? (attr["planSummary"] as string) : "";
+      const ns = typeof attr["ns"] === "string" ? (attr["ns"] as string) : "";
+      if (plan.startsWith("COLLSCAN") && ns && !/^(local|admin|config)\./.test(ns)) {
+        log.collscanCount = (log.collscanCount ?? 0) + 1;
+        bump(this.collscanNs, ns);
+      }
+      const cmd = attr["command"] as Record<string, unknown> | undefined;
+      if (cmd && typeof cmd === "object") {
+        if ("findAndModify" in cmd || "findandmodify" in cmd) {
+          log.findAndModifySlowCount = (log.findAndModifySlowCount ?? 0) + 1;
+        }
+        const dur = Number(attr["durationMillis"] ?? 0);
+        const isRead = "find" in cmd || "aggregate" in cmd || "count" in cmd || "distinct" in cmd;
+        if (isRead && dur >= 10_000 && !("maxTimeMS" in cmd) && !/^(local|admin|config)\./.test(ns)) {
+          log.longOpsWithoutMaxTimeMS = (log.longOpsWithoutMaxTimeMS ?? 0) + 1;
+        }
+      }
+    }
+
+    // --- Client metadata → drivers / app names (id 51800) ---
+    if (e.id === 51800 || msg === "client metadata") {
+      const doc = attr["doc"] as any;
+      const d = doc?.driver;
+      if (d && typeof d.name === "string") {
+        // Skip server-internal clients (replication / mirroring / mongos pools).
+        if (!/^(NetworkInterfaceTL|MongoDB Internal Client)/.test(d.name)) {
+          bump(this.driverCounts, `${d.name}\u0000${String(d.version ?? "")}`);
+        }
+      }
+      const app = doc?.application?.name;
+      if (typeof app === "string" && app) bump(this.appCounts, app);
+    }
+
+    // --- TLS / deprecation warnings ---
+    if (e.id === 23237) log.tlsIpInDnsNameCount = (log.tlsIpInDnsNameCount ?? 0) + 1;
+    if (e.id === 23236) log.tlsServerOwnCertCount = (log.tlsServerOwnCertCount ?? 0) + 1;
+    if (sev === "W" && /deprecated/i.test(msg) && e.id !== 23237) bump(this.deprecationCounts, msg.slice(0, 160));
+
+    // --- Log rotation ---
+    if (e.id === 23166 || /Log rotation initiated/i.test(msg)) {
+      log.logRotationCount = (log.logRotationCount ?? 0) + 1;
     }
   }
 
@@ -168,6 +223,11 @@ export class MongodLogAccumulator {
     if (this.skipped > 0) {
       this.warnings.push(`${this.skipped} non-JSON / unparsable line(s) skipped.`);
     }
+    if (this.slowQueryLinesDropped > 0) {
+      this.warnings.push(
+        `${this.slowQueryLinesDropped} slow-query line(s) beyond the first ${this.maxSlowQueryLines} not retained for analysis.`,
+      );
+    }
     if (this.errorMsgCounts.size > 0) {
       this.log.topErrors = [...this.errorMsgCounts.entries()]
         .map(([msg, v]) => ({ msg, count: v.count, sample: v.sample }))
@@ -175,8 +235,24 @@ export class MongodLogAccumulator {
         .slice(0, 5);
     }
     if (this.host) this.log.hostname = this.host;
+    if (this.driverCounts.size) {
+      this.log.drivers = top(this.driverCounts, 20).map(([k, count]) => {
+        const [name, version] = k.split("\u0000");
+        return { name: name!, version: version ?? "", count };
+      });
+    }
+    if (this.appCounts.size) this.log.appNames = top(this.appCounts, 10).map(([name, count]) => ({ name, count }));
+    if (this.deprecationCounts.size) this.log.deprecations = top(this.deprecationCounts, 10).map(([msg, count]) => ({ msg, count }));
+    if (this.collscanNs.size) this.log.collscanNamespaces = top(this.collscanNs, 10).map(([ns, count]) => ({ ns, count }));
     return { log: this.log, slowQueryLines: this.slowQueryLines, host: this.host };
   }
+}
+
+function bump(m: Map<string, number>, k: string): void {
+  m.set(k, (m.get(k) ?? 0) + 1);
+}
+function top(m: Map<string, number>, n: number): Array<[string, number]> {
+  return [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, n);
 }
 
 /** Parse a mongod.log held in memory as a string. */

@@ -5,6 +5,7 @@ import { Scheduler } from "../scheduler/scheduler.js";
 import { bus, type AgentEvent } from "../events/bus.js";
 import { closeMongoClient } from "../store/mongo/client.js";
 import { isMultipart, parseMultipart } from "./multipart.js";
+import { buildTopologyGraph } from "../core/topologyGraph.js";
 
 /**
  * Minimal HTTP API + dashboard for the health agent.
@@ -23,6 +24,7 @@ import { isMultipart, parseMultipart } from "./multipart.js";
  *   POST /api/sources/:id/scan      run a scan (?summarize=1)
  *   GET  /api/scans?sourceId=:id    list scan snapshots
  *   GET  /api/scans/:scanId         full scan result (facts+findings+analysis)
+ *   GET  /api/scans/:scanId/topology  render-ready topology graph for that scan
  *   GET  /api/sources/:id/capacity  capacity report (cached; ?refresh=1 recomputes,
  *                                   ?cachedOnly=1 returns cache or 204, no compute)
  *   GET  /api/sources/:id/risks     risk register report (cached; ?refresh=1 recomputes,
@@ -388,7 +390,7 @@ async function handle(
     const summarize = url.searchParams.get("summarize") === "1";
     try {
       const result = await service.scanSource(id, summarize, { emitEvents: true });
-      return sendJson(res, 200, result);
+      return sendJson(res, 200, { ...result, topologyGraph: buildTopologyGraph(result.facts) });
     } catch (err) {
       return sendJson(res, 400, { error: (err as Error).message });
     }
@@ -426,8 +428,8 @@ async function handle(
     const metricsParam = url.searchParams.get("metrics");
     const metrics = metricsParam ? metricsParam.split(",").map((m) => m.trim()).filter(Boolean) : undefined;
     const days = Number(url.searchParams.get("days") ?? 90);
-    const since = Number.isFinite(days) && days > 0 ? new Date(Date.now() - days * 86_400_000) : undefined;
     try {
+      const since = Number.isFinite(days) && days > 0 ? await service.metricWindowStart(id, days) : undefined;
       return sendJson(res, 200, await service.getNodeMetrics(id, { processId, metrics, since }));
     } catch (err) {
       return sendJson(res, 400, { error: (err as Error).message });
@@ -465,10 +467,18 @@ async function handle(
     return sendJson(res, 200, await service.listScans(sid));
   }
 
+  const scanTopology = path.match(/^\/api\/scans\/([^/]+)\/topology$/);
+  if (method === "GET" && scanTopology) {
+    const scan = await service.getScan(decodeURIComponent(scanTopology[1]!));
+    if (!scan) return sendJson(res, 404, { error: "not found" });
+    return sendJson(res, 200, buildTopologyGraph(scan.facts));
+  }
+
   const scanId = path.match(/^\/api\/scans\/([^/]+)$/);
   if (method === "GET" && scanId) {
     const scan = await service.getScan(decodeURIComponent(scanId[1]!));
-    return sendJson(res, scan ? 200 : 404, scan ?? { error: "not found" });
+    if (!scan) return sendJson(res, 404, { error: "not found" });
+    return sendJson(res, 200, { ...scan, topologyGraph: buildTopologyGraph(scan.facts) });
   }
 
   if (method === "GET" && path === "/api/chat/available") {
